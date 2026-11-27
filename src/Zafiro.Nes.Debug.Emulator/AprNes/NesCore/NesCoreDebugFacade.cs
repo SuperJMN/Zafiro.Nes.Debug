@@ -74,12 +74,14 @@ unsafe public partial class NesCore
     private static Action<ushort, ushort>? debugReadObserver;
     private static Action<NesCoreDebugPpuRegisterWrite>? debugPpuRegisterWriteObserver;
 
-    public static bool DebugLoad(byte[] romBytes)
+    public static bool DebugLoad(byte[] romBytes) => DebugLoad(romBytes, RegionType.NTSC);
+
+    public static bool DebugLoad(byte[] romBytes, RegionType region)
     {
         HeadlessMode = true;
         AnalogEnabled = false;
         exit = false;
-        Region = RegionType.NTSC;
+        Region = region;
         debugCpuCycles = 0;
         debugTimingInitialized = false;
         debugCurrentInstructionPc = 0;
@@ -87,6 +89,11 @@ unsafe public partial class NesCore
         DebugSetPpuRegisterWriteObserver(null);
 
         if (!init(romBytes))
+        {
+            return false;
+        }
+
+        if (isFDS && region != RegionType.NTSC)
         {
             return false;
         }
@@ -282,7 +289,7 @@ unsafe public partial class NesCore
             (ppuMaskRegister & 0x18) != 0,
             (ppuMaskRegister & 0x10) != 0,
             (ppuMaskRegister & 0x08) != 0,
-            debugCpuCycles * 3);
+            Region == RegionType.PAL ? debugCpuCycles * 16 / 5 : debugCpuCycles * 3);
     }
 
     public static void DebugSaveState(BinaryWriter writer)
@@ -294,9 +301,23 @@ unsafe public partial class NesCore
 
     public static void DebugLoadState(BinaryReader reader)
     {
-        ReadStateFields(reader, GetCoreStateFieldMap(), null);
+        var coreFields = ReadStateFieldEntries(reader, GetCoreStateFieldMap());
+        foreach (var (field, value) in coreFields)
+        {
+            if (field.Name == nameof(Region) && value is RegionType incoming && incoming != Region)
+            {
+                throw new InvalidDataException($"Cannot load a {incoming} savestate into a core initialized for {Region}.");
+            }
+        }
+
+        foreach (var (field, value) in coreFields)
+        {
+            field.SetValue(null, value);
+        }
+
         ReadMapperState(reader);
         ReadUnmanagedBlocks(reader);
+        BindRegionTickFunctions();
         MapperObj?.UpdateCHRBanks();
         RebuildPaletteCache();
         UpdateIRQLine();
@@ -320,8 +341,49 @@ unsafe public partial class NesCore
     private static void StepCpuCycle()
     {
         BindDebugTiming();
-        MasterClockTickUnrolledNTSC();
+        if (!isFDS && Region == RegionType.PAL)
+        {
+            do
+            {
+                MasterClockTickInlinePAL();
+            }
+            while (mcCpuClock != 0);
+        }
+        else if (!isFDS && Region == RegionType.Dendy)
+        {
+            MasterClockTickUnrolledDendy();
+        }
+        else
+        {
+            MasterClockTickUnrolledNTSC();
+        }
+
         debugCpuCycles++;
+    }
+
+    private static void BindRegionTickFunctions()
+    {
+        if (isFDS)
+        {
+            nestedTick7Fn = &NestedTick7_NTSC;
+            nestedTick2Fn = &NestedTick2_NTSC;
+        }
+        else if (Region == RegionType.PAL)
+        {
+            mcTickFn = &MasterClockTickInlinePAL;
+            nestedTick7Fn = &NestedTick7_PAL;
+            nestedTick2Fn = &NestedTick2_PAL;
+        }
+        else if (Region == RegionType.Dendy)
+        {
+            nestedTick7Fn = &NestedTick7_Dendy;
+            nestedTick2Fn = &NestedTick2_Dendy;
+        }
+        else
+        {
+            nestedTick7Fn = &NestedTick7_NTSC;
+            nestedTick2Fn = &NestedTick2_NTSC;
+        }
     }
 
     private static void BindDebugTiming()
@@ -331,16 +393,24 @@ unsafe public partial class NesCore
             return;
         }
 
+        BindRegionTickFunctions();
         if (isFDS)
         {
-            nestedTick7Fn = &NestedTick7_NTSC;
-            nestedTick2Fn = &NestedTick2_NTSC;
             WarmUpFDS();
+        }
+        else if (Region == RegionType.PAL)
+        {
+            while (mcCpuClock != 0)
+            {
+                MasterClockTickInlinePAL();
+            }
+        }
+        else if (Region == RegionType.Dendy)
+        {
+            WarmUpDendy();
         }
         else
         {
-            nestedTick7Fn = &NestedTick7_NTSC;
-            nestedTick2Fn = &NestedTick2_NTSC;
             WarmUpNTSC();
         }
 
@@ -426,9 +496,12 @@ unsafe public partial class NesCore
         }
     }
 
-    private static void ReadStateFields(BinaryReader reader, IReadOnlyDictionary<string, FieldInfo> fields, object? target)
+    private static List<(FieldInfo Field, object? Value)> ReadStateFieldEntries(
+        BinaryReader reader,
+        IReadOnlyDictionary<string, FieldInfo> fields)
     {
         var count = reader.ReadInt32();
+        var entries = new List<(FieldInfo Field, object? Value)>(count);
         for (var i = 0; i < count; i++)
         {
             var key = reader.ReadString();
@@ -438,7 +511,16 @@ unsafe public partial class NesCore
                 continue;
             }
 
-            var value = ReadStateValue(reader, field.FieldType);
+            entries.Add((field, ReadStateValue(reader, field.FieldType)));
+        }
+
+        return entries;
+    }
+
+    private static void ReadStateFields(BinaryReader reader, IReadOnlyDictionary<string, FieldInfo> fields, object? target)
+    {
+        foreach (var (field, value) in ReadStateFieldEntries(reader, fields))
+        {
             field.SetValue(target, value);
         }
     }

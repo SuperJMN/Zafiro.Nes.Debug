@@ -29,7 +29,7 @@ namespace AprNes
             CHR_ROM_count = _CHR_ROM_count;
             PRG_ROM_count = _PRG_ROM_count;
             Vertical = _Vertical;
-            PRG_Bankselect = _PRG_ROM_count - 2;
+            PRG_Bankselect = _PRG_ROM_count > 1 ? _PRG_ROM_count - 2 : 0;
             NES_MEM = NesCore.NES_MEM;
             // Pow2 verification (CHR=0 means CHR-RAM; skip check then)
             if (_CHR_ROM_count > 0 && (_CHR_ROM_count & (_CHR_ROM_count - 1)) != 0)
@@ -92,14 +92,19 @@ namespace AprNes
             }
             else if (address < 0xc000) { CHR0_Bankselect = MapperRegBuffer; UpdateCHRBanks(); }// $A000-$BFFF (low bit ignored in 8 KB mode)
             else if (address < 0xe000) { CHR1_Bankselect = MapperRegBuffer; UpdateCHRBanks(); } // $C000-$DFFF (ignored in 8 KB mode)
-            else PRG_Bankselect = MapperRegBuffer & 0xf;//$E000-$FFFF
+            else PRG_Bankselect = PRG_ROM_count > 0 ? (MapperRegBuffer & 0xf) % PRG_ROM_count : 0;//$E000-$FFFF
 
             MapperShiftCount = MapperRegBuffer = 0;
         }
 
         public byte MapperR_RPG(ushort address)
         {
-            if (PRG_Bankmode == 0 || PRG_Bankmode == 1) return PRG_ROM[(address - 0x8000) + ((PRG_Bankselect & 0xE) << 14)];//32k
+            if (PRG_Bankmode == 0 || PRG_Bankmode == 1)
+            {
+                int pairs = PRG_ROM_count >> 1;
+                int bank32k = pairs > 0 ? ((PRG_Bankselect >> 1) % pairs) << 1 : 0;
+                return PRG_ROM[(address - 0x8000) + (bank32k << 14)];//32k
+            }
             else if (PRG_Bankmode == 2)
             {
                 if (address < 0xc000) return PRG_ROM[address - 0x8000];//fixed

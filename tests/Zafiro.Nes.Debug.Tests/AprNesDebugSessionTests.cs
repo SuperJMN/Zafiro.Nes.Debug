@@ -755,6 +755,75 @@ public sealed class AprNesDebugSessionTests : NromSessionConformanceTests<AprNes
         return rom;
     }
 
+    [Fact]
+    public void DebugLoad_supports_pal_timing_and_deterministic_savestate_replay()
+    {
+        // Program reads $2002 (NestedTick7) and writes $2000 (NestedTick2)
+        // inside its loop so PAL nested tick handlers are exercised too.
+        byte[] program =
+        [
+            0xAD, 0x02, 0x20, // LDA $2002
+            0xA9, 0x00,       // LDA #$00
+            0x8D, 0x00, 0x20, // STA $2000
+            0x4C, 0x00, 0x80, // JMP $8000
+        ];
+        var rom = NromTestRomBuilder.CreateProgram(program).Bytes;
+
+        try
+        {
+            Assert.True(AprNes.NesCore.DebugLoad(rom, AprNes.NesCore.RegionType.NTSC));
+            AprNes.NesCore.DebugRunFrame(); // align to frame boundary after reset
+            var ntscStart = AprNes.NesCore.DebugReadRegisters().Cycles;
+            AprNes.NesCore.DebugRunFrame();
+            var ntscFrameCycles = AprNes.NesCore.DebugReadRegisters().Cycles - ntscStart;
+
+            Assert.True(AprNes.NesCore.DebugLoad(rom, AprNes.NesCore.RegionType.PAL));
+            Assert.Equal(AprNes.NesCore.RegionType.PAL, AprNes.NesCore.Region);
+            AprNes.NesCore.DebugRunFrame(); // align to frame boundary after reset
+            var palStart = AprNes.NesCore.DebugReadRegisters().Cycles;
+            AprNes.NesCore.DebugRunFrame();
+            var palFrameCycles = AprNes.NesCore.DebugReadRegisters().Cycles - palStart;
+
+            // PAL frames span 312 scanlines (~33,247 CPU cycles) vs NTSC's 262 (~29,780).
+            Assert.InRange(ntscFrameCycles, 29000UL, 30500UL);
+            Assert.InRange(palFrameCycles, 32500UL, 34000UL);
+
+            using var palState = new MemoryStream();
+            using (var writer = new BinaryWriter(palState, System.Text.Encoding.UTF8, leaveOpen: true))
+                AprNes.NesCore.DebugSaveState(writer);
+
+            var startFrame = AprNes.NesCore.frame_count;
+            while (AprNes.NesCore.frame_count == startFrame)
+                AprNes.NesCore.DebugStepInstruction();
+            var first = AprNes.NesCore.DebugReadRegisters();
+
+            palState.Position = 0;
+            using (var reader = new BinaryReader(palState, System.Text.Encoding.UTF8, leaveOpen: true))
+                AprNes.NesCore.DebugLoadState(reader);
+
+            var replayStart = AprNes.NesCore.frame_count;
+            while (AprNes.NesCore.frame_count == replayStart)
+                AprNes.NesCore.DebugStepInstruction();
+            var second = AprNes.NesCore.DebugReadRegisters();
+
+            Assert.Equal(first, second);
+
+            // Loading a PAL savestate into an NTSC-initialized core must fail cleanly
+            // without mutating the loaded NTSC core state.
+            Assert.True(AprNes.NesCore.DebugLoad(rom, AprNes.NesCore.RegionType.NTSC));
+            var ntscBeforeMismatch = AprNes.NesCore.DebugReadRegisters();
+            palState.Position = 0;
+            using var mismatchReader = new BinaryReader(palState, System.Text.Encoding.UTF8, leaveOpen: true);
+            Assert.Throws<InvalidDataException>(() => AprNes.NesCore.DebugLoadState(mismatchReader));
+            Assert.Equal(AprNes.NesCore.RegionType.NTSC, AprNes.NesCore.Region);
+            Assert.Equal(ntscBeforeMismatch, AprNes.NesCore.DebugReadRegisters());
+        }
+        finally
+        {
+            AprNes.NesCore.DebugLoad(rom, AprNes.NesCore.RegionType.NTSC);
+        }
+    }
+
     private sealed class TempRom : IDisposable
     {
         public TempRom(byte[] bytes)

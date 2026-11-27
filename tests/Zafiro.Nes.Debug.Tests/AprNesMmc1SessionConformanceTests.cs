@@ -56,6 +56,32 @@ public sealed class AprNesMmc1SessionConformanceTests : NesDebugSessionConforman
         Assert.Equal(fixture.PrgSentinels[expectedUpperBank], upper.Value.Bytes[0]);
     }
 
+    [Theory]
+    [InlineData(0, 15, 2, 3)]
+    [InlineData(2, 9, 0, 1)]
+    [InlineData(3, 9, 1, 3)]
+    public void Out_of_range_prg_bank_writes_wrap_modulo_prg_bank_count(
+        int prgMode,
+        int selectedBank,
+        int expectedLowerBank,
+        int expectedUpperBank)
+    {
+        var fixture = Mmc1TestRomBuilder.CreateBankedFixture();
+        using var rom = TemporaryTestFile.FromBytes(fixture.Bytes);
+        using var session = CreateSession();
+
+        AssertSuccess(session.LoadRom(rom.Path));
+        WriteSerial(session, 0x8000, (byte)(0x02 | (prgMode << 2)));
+        WriteSerial(session, 0xE000, (byte)selectedBank);
+
+        var lower = session.ReadMemory(0xBFF0, 1);
+        var upper = session.ReadMemory(0xFFF0, 1);
+        AssertSuccess(lower);
+        AssertSuccess(upper);
+        Assert.Equal(fixture.PrgSentinels[expectedLowerBank], lower.Value.Bytes[0]);
+        Assert.Equal(fixture.PrgSentinels[expectedUpperBank], upper.Value.Bytes[0]);
+    }
+
     [Fact]
     public void Prg_register_commits_only_after_the_fifth_serial_write()
     {
